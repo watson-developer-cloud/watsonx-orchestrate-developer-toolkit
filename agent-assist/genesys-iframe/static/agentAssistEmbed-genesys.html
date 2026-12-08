@@ -34,10 +34,13 @@
         - cc_config.*: An open bucket of properties that may be added. These properties are sent to wxO when
           it is subscribing to the conversation.
 
-    This page is initially loaded with the "oauthClientId" and "pcEnvironment" parameters. This page will then redirect
-    to the OAuth endpoints used by Genesys. Once authorization is complete, this page will be loaded again except
-    "oauthClientId" and "pcEnvironment" will be replaced by "code" and "state" parameters. The "code" parameter is
-    then passed to the endpoint used for the token exchange.
+    This page is initially loaded with the "oauthClientId" and "pcEnvironment" parameters. The Genesys login page
+    cannot be shown inside an iframe (it sends "frame-ancestors 'none'"), so this page first tries the OAuth endpoints
+    used by Genesys in a hidden iframe. If the agent still has a Genesys session, Genesys redirects the hidden iframe
+    back to this page with "code" and "state" parameters. If no code arrives within SILENT_TIMEOUT_MS, this page shows a
+    sign-in button that opens the same endpoints in a popup. Either way, the copy of this page that Genesys redirects
+    back to posts "code" and "state" to the page that opened it (this page, still waiting) and, in the popup, closes.
+    The "code" parameter is then passed to the endpoint used for the token exchange.
 
     This page will wait to receive a "wxOAgentAssist:waitingForAuth" message from the contained iframe before sending
     it the JWT.
@@ -51,6 +54,35 @@
                 margin: 0;
                 width: 100%;
                 height: 100%;
+            }
+            #authPanel {
+                box-sizing: border-box;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 1rem;
+                height: 100%;
+                padding: 1.5rem;
+                text-align: center;
+                font-family: 'IBM Plex Sans', system-ui, sans-serif;
+                font-size: 14px;
+                color: #161616;
+            }
+            #authPanel button {
+                padding: 0.75rem 1.5rem;
+                border: 0;
+                background: #0f62fe;
+                color: #ffffff;
+                font: inherit;
+                cursor: pointer;
+            }
+            #authPanel button:hover {
+                background: #0050e6;
+            }
+            #authPanel button:focus-visible {
+                outline: 2px solid #0f62fe;
+                outline-offset: 2px;
             }
         </style>
     </head>
@@ -113,6 +145,9 @@
                 const hash = await crypto.subtle.digest('SHA-256', enc);
                 return base64UrlEncode(hash);
             }
+
+            // How long to wait for the hidden iframe to return a code before asking the agent to sign in.
+            const SILENT_TIMEOUT_MS = 5000;
 
             // ── Session storage keys ────────────────────────────────────────────────────
             const SK_VERIFIER = 'pkce_verifier';
@@ -198,34 +233,50 @@
             }
 
             /**
-             * Runs the behavior of this page. If no code is present, this will initiate the Genesys OAuth flow. If a code is present, that
-             * means that flow has started and we can continue to exchange the code for a jwt.
+             * Exchanges the code received from the sign-in popup for a jwt and loads the dashboard.
+             */
+            async function completeAuth(code) {
+                const verifier = sessionStorage.getItem(SK_VERIFIER);
+                const clientId = sessionStorage.getItem(SK_CLIENT_ID);
+                const environment = sessionStorage.getItem(SK_ENVIRONMENT);
+                const originalQuery = sessionStorage.getItem(ORIGINAL_QUERY);
+
+                // Clean up session storage — verifier is single-use
+                sessionStorage.removeItem(SK_VERIFIER);
+                sessionStorage.removeItem(SK_STATE);
+                sessionStorage.removeItem(SK_CLIENT_ID);
+                sessionStorage.removeItem(SK_ENVIRONMENT);
+                sessionStorage.removeItem(ORIGINAL_QUERY);
+
+                insertDashboard(originalQuery, true);
+
+                const redirectUri = window.location.origin + window.location.pathname;
+
+                const jwt = await callCreateJwt({ code, verifier, redirectUri, clientId, environment });
+                handleJwt(jwt);
+            }
+
+            /**
+             * Runs the behavior of this page. If no code is present, this will show the button that starts the Genesys OAuth flow in a
+             * popup. If a code or an error is present, this is the popup or hidden iframe that Genesys redirected back to, so hand the
+             * result to the page that opened it.
              */
             async function run() {
                 const code = urlParams.get('code');
+                const authError = urlParams.get('error');
                 const retState = urlParams.get('state');
 
-                // ── Step 2: Returning from Genesys with ?code= ────────────────────────
-                if (code) {
-                    const verifier = sessionStorage.getItem(SK_VERIFIER);
-                    const savedState = sessionStorage.getItem(SK_STATE);
-                    const clientId = sessionStorage.getItem(SK_CLIENT_ID);
-                    const environment = sessionStorage.getItem(SK_ENVIRONMENT);
-                    const originalQuery = sessionStorage.getItem(ORIGINAL_QUERY);
-
-                    // Clean up session storage — verifier is single-use
-                    sessionStorage.removeItem(SK_VERIFIER);
-                    sessionStorage.removeItem(SK_STATE);
-                    sessionStorage.removeItem(SK_CLIENT_ID);
-                    sessionStorage.removeItem(SK_ENVIRONMENT);
-                    sessionStorage.removeItem(ORIGINAL_QUERY);
-
-                    insertDashboard(originalQuery, true);
-
-                    const redirectUri = window.location.origin + window.location.pathname;
-
-                    const jwt = await callCreateJwt({ code, verifier, redirectUri, clientId, environment });
-                    handleJwt(jwt);
+                // ── Step 2 (popup or hidden iframe): Returning from Genesys with ?code= or ?error= ──
+                if (code || authError) {
+                    const target = window.opener || (window.parent !== window ? window.parent : null);
+                    if (target) {
+                        target.postMessage({ type: 'wxOAgentAssist:genesysCode', code, error: authError, state: retState }, window.location.origin);
+                        if (window.opener) {
+                            window.close();
+                        }
+                    } else {
+                        console.error(`${DEBUG_LABEL} Received an authorization response but there is no page to hand it to.`);
+                    }
                     return;
                 }
 
@@ -267,7 +318,73 @@
                 authUrl.searchParams.set('code_challenge_method', 'S256');
                 authUrl.searchParams.set('state', state);
 
-                window.location.href = authUrl.toString();
+                // The code comes back from either the hidden iframe or the sign-in popup below.
+                let silentFrame = null;
+                let silentTimer = null;
+                const signInButton = document.createElement('button');
+
+                // Status shown to the agent while we wait on Genesys, and again with the button if sign-in is needed.
+                const authPanel = document.createElement('div');
+                authPanel.id = 'authPanel';
+                authPanel.setAttribute('role', 'status');
+                const authMessage = document.createElement('div');
+                authMessage.textContent = 'Connecting to Agent Assist…';
+                authPanel.appendChild(authMessage);
+                document.body.appendChild(authPanel);
+
+                window.addEventListener('message', (event) => {
+                    const data = event.data;
+                    if (event.origin !== window.location.origin || !data || data.type !== 'wxOAgentAssist:genesysCode') {
+                        return;
+                    }
+                    if (data.state !== sessionStorage.getItem(SK_STATE)) {
+                        console.warn(`${DEBUG_LABEL} Ignoring authorization code with an unexpected state.`);
+                        return;
+                    }
+                    clearTimeout(silentTimer);
+                    if (silentFrame) {
+                        silentFrame.remove();
+                    }
+                    if (data.error) {
+                        // Genesys refused the request (for example the agent denied access). Keep the button so they can try again.
+                        console.error(`${DEBUG_LABEL} Genesys returned an authorization error: ${data.error}`);
+                        authMessage.textContent = 'Sign-in was not completed. Sign in to load Agent Assist.';
+                        authPanel.appendChild(signInButton);
+                        signInButton.focus();
+                        return;
+                    }
+                    authPanel.remove();
+                    window.focus();
+                    completeAuth(data.code);
+                });
+
+                // The Genesys login page can't be shown in this iframe, so the button opens it in a popup. This must happen in a
+                // click or the browser blocks the popup.
+                signInButton.type = 'button';
+                signInButton.textContent = 'Sign in to Genesys Cloud';
+                signInButton.addEventListener('click', () => {
+                    if (!window.open(authUrl.toString(), 'wxoGenesysSignIn', 'popup,width=520,height=720')) {
+                        console.error(`${DEBUG_LABEL} The sign-in popup was blocked by the browser or by the iframe sandbox.`);
+                        authMessage.textContent = 'The sign-in window was blocked. Allow pop-ups for this page, or ask your administrator to allow pop-ups in the Agent Assist integration.';
+                    }
+                });
+
+                // First try to get a code silently in a hidden iframe. This works while the agent still has a Genesys session. If the
+                // session has expired, Genesys shows its login page, which can't be framed, so no code arrives and we show the button.
+                silentFrame = document.createElement('iframe');
+                silentFrame.title = 'Genesys Cloud session check';
+                silentFrame.setAttribute('aria-hidden', 'true');
+                silentFrame.style.display = 'none';
+                silentFrame.src = authUrl.toString();
+                document.body.appendChild(silentFrame);
+
+                silentTimer = setTimeout(() => {
+                    console.log(`${DEBUG_LABEL} No authorization code from the hidden iframe. Showing the sign-in button.`);
+                    silentFrame.remove();
+                    authMessage.textContent = 'Your Genesys Cloud session has expired. Sign in to load Agent Assist.';
+                    authPanel.appendChild(signInButton);
+                    signInButton.focus();
+                }, SILENT_TIMEOUT_MS);
             }
 
             // ── Server call ────────────────────────────────────────────────────────────
