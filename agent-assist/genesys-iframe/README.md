@@ -20,4 +20,6 @@ Set `EMBED_HOST_URL` at the top of `agentAssistEmbed-genesys.html` to the defaul
 
 You can also override this value dynamically at runtime by passing a `hostUrl` or `embedHost` query parameter to the loader iframe. The correct dashboard path (`/agentAssist` or `/wxochat`) is automatically resolved based on the host URL.
 
+The Genesys login page cannot be shown in an iframe. When an agent's Genesys session has expired, the loader shows a sign-in button that opens the login page in a popup. For this to work, the iframe sandbox options of the Genesys integration must include `allow-popups` and `allow-popups-to-escape-sandbox`.
+
 Refer to the [Genesys integration docs](https://www.ibm.com/docs/en/watsonx/watson-orchestrate/base?topic=platform-integration-genesys#configuring-agent-assist-mode) for more information.
